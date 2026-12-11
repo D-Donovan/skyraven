@@ -20,9 +20,30 @@ jobs:
 
       - name: Fetch latest ISS TLE
         run: |
-          curl -fsS --retry 3 --retry-delay 5 --max-time 30 \
-            "https://api.wheretheiss.at/v1/satellites/25544/tles" -o /tmp/tle.json
-          jq -c '{line1, line2, tle_timestamp}' /tmp/tle.json > data/iss-tle.json
+          set -euo pipefail
+          mkdir -p data
+
+          # Primary source. --retry-all-errors so a dropped connection
+          # ("Connection reset by peer") is retried, not just HTTP 5xx.
+          if curl -fsS --retry 5 --retry-delay 10 --retry-all-errors --max-time 30                "https://api.wheretheiss.at/v1/satellites/25544/tles" -o /tmp/tle.json              && jq -e '.line1 and .line2 and .tle_timestamp' /tmp/tle.json > /dev/null; then
+            jq -c '{line1, line2, tle_timestamp}' /tmp/tle.json > data/iss-tle.json
+          else
+            echo "::warning::wheretheiss.at failed; falling back to CelesTrak"
+            curl -fsS --retry 5 --retry-delay 10 --retry-all-errors --max-time 30               "https://celestrak.org/NORAD/elements/gp.php?CATNR=25544&FORMAT=tle" -o /tmp/tle.txt
+            python3 - <<'PY'
+          import json, datetime
+          lines = [l.rstrip() for l in open("/tmp/tle.txt") if l.strip()]
+          l1 = next(l for l in lines if l.startswith("1 25544"))
+          l2 = next(l for l in lines if l.startswith("2 25544"))
+          # TLE epoch = YYDDD.DDDDDDDD (line 1, cols 19-32); DDD is 1-based day of year
+          yy, day = int(l1[18:20]), float(l1[20:32])
+          year = 2000 + yy if yy < 57 else 1900 + yy
+          jan1 = datetime.datetime(year, 1, 1, tzinfo=datetime.timezone.utc)
+          ts = int(round(jan1.timestamp() + (day - 1) * 86400))
+          json.dump({"line1": l1, "line2": l2, "tle_timestamp": ts},
+                    open("data/iss-tle.json", "w"), separators=(",", ":"))
+          PY
+          fi
           echo "Updated: $(cat data/iss-tle.json)"
 
       - name: Commit if changed
